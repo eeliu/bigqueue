@@ -1,6 +1,9 @@
 package bigqueue
 
-import "errors"
+import (
+	"errors"
+	"os"
+)
 
 var (
 	// ErrEmptyQueue is returned when dequeue is performed on an empty queue.
@@ -112,6 +115,9 @@ func (q *MmapQueue) dequeueString(state *consumerState) (string, error) {
 // dequeueReader reads a whole record before advancing the shared consumer
 // cursor and its v1 metadata. The caller holds the queue lock.
 func (q *MmapQueue) dequeueReader(r reader, state *consumerState) error {
+	if q.closed {
+		return os.ErrClosed
+	}
 	if q.tail.before(state.position) {
 		return ErrInvalidQueueState
 	}

@@ -23,6 +23,8 @@ const (
 )
 
 var (
+	// ErrQueueInUse is returned when another handle holds the queue directory lock.
+	ErrQueueInUse = errors.New("bigqueue: queue directory already open")
 	// ErrInvalidArenaSize is returned when persisted arena size
 	// doesn't match with desired arena size.
 	ErrInvalidArenaSize = errors.New("mismatch in arena size")
@@ -49,6 +51,7 @@ type MmapQueue struct {
 	conf      *bqConfig
 	am        *arenaManager
 	md        *metadata
+	dirLock   *os.File // Owns the advisory lock until Close releases it.
 	consumers map[string]*consumerState
 	dc        *consumerState
 	head      arenaCursor // logical starting position for new consumers
@@ -63,6 +66,7 @@ type MmapQueue struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	closed    bool // Protected by lock. Set before releasing any resources.
 
 	br bytesReader
 	sr stringReader
@@ -71,7 +75,9 @@ type MmapQueue struct {
 	tw taggedBytesWriter
 }
 
-// NewMmapQueue constructs a new persistent queue.
+// NewMmapQueue constructs a persistent queue and holds an exclusive advisory
+// lock on dir until Close. It returns ErrQueueInUse if another handle owns
+// that lock. Processes opening the same queue must all participate in locking.
 func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 	complete := false
 
@@ -81,6 +87,16 @@ func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 			return nil, err
 		}
 	}
+
+	dirLock, err := openQueueDirectoryLock(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !complete {
+			_ = dirLock.Close()
+		}
+	}()
 
 	md, err := newMetadata(dir, conf.arenaSize)
 	if err != nil {
@@ -112,6 +128,7 @@ func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 		conf:      conf,
 		am:        am,
 		md:        md,
+		dirLock:   dirLock,
 		consumers: make(map[string]*consumerState, len(md.co)),
 		tail:      arenaCursor{node: index.nodes[tailID], offset: tailOffset},
 		drain:     make(chan struct{}, 1),
@@ -192,6 +209,9 @@ func (q *MmapQueue) restoreCursor(index arenaIndex, id, offset int) (arenaCursor
 // consumer finds shared state or initializes it at start. Callers must hold
 // the queue lock after construction.
 func (q *MmapQueue) consumer(name string, start arenaCursor) (*consumerState, error) {
+	if q.closed {
+		return nil, os.ErrClosed
+	}
 	if state, ok := q.consumers[name]; ok {
 		return state, nil
 	}
@@ -254,7 +274,7 @@ func (q *MmapQueue) getArena(node *arenaNode) (*mmap.File, error) {
 	return node.mapping, nil
 }
 
-// Close will close metadata and arena manager.
+// Close closes the metadata and arena manager, then releases the directory lock.
 // Close is idempotent: subsequent calls return the same result as the first
 // call and do not panic.
 func (q *MmapQueue) Close() error {
@@ -273,11 +293,15 @@ func (q *MmapQueue) Close() error {
 		q.lock.Lock()
 		defer q.lock.Unlock()
 
+		q.closed = true
 		if err := q.md.close(); err != nil {
 			q.closeErr = err
 		}
 
 		if err := q.am.close(); err != nil {
+			q.closeErr = err
+		}
+		if err := q.dirLock.Close(); err != nil && q.closeErr == nil {
 			q.closeErr = err
 		}
 	})
@@ -290,6 +314,9 @@ func (q *MmapQueue) Flush() error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
+	if q.closed {
+		return os.ErrClosed
+	}
 	if err := q.am.flush(); err != nil {
 		return err
 	}
@@ -355,7 +382,7 @@ func (q *MmapQueue) periodicFlush() {
 // gc advances the persisted logical head before reclaiming the disk prefix.
 // All registered consumers, including those without a live handle, pin data.
 func (q *MmapQueue) gc() {
-	if q.conf.maxArenasToKeep <= 0 || len(q.consumers) == 0 {
+	if q.closed || q.conf.maxArenasToKeep <= 0 || len(q.consumers) == 0 {
 		return
 	}
 

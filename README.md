@@ -27,6 +27,10 @@ bq, err := bigqueue.NewMmapQueue("path/to/queue")
 defer bq.Close()
 ```
 
+Each queue directory has one active `MmapQueue` handle. A second open returns
+`ErrQueueInUse` until the first handle is closed. Processes accessing the same
+directory must all use a version that participates in directory locking.
+
 bigqueue persists the data of the queue in multiple Arenas.
 Each Arena is a file on disk that is mapped into memory (RAM)
 using mmap syscall. Default size of each Arena is set to 128MB.
