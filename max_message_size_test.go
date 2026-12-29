@@ -5,26 +5,55 @@ import (
 	"testing"
 )
 
-// TestDefaultMaxMessageSize verifies that messages larger than the default
-// 1 MiB limit are rejected with ErrMessageTooLarge.
-func TestDefaultMaxMessageSize(t *testing.T) {
+// TestOptInMaxMessageSize verifies that the limit applies to new writes even
+// when the queue already contains a larger message.
+func TestOptInMaxMessageSize(t *testing.T) {
+	const limit = 1024 * 1024
 	dir := t.TempDir()
-	bq, err := NewMmapQueue(dir, SetArenaSize(4096))
+	bq, err := NewMmapQueue(dir)
 	if err != nil {
 		t.Fatalf("NewMmapQueue: %v", err)
 	}
 	defer bq.Close()
+	msg := bytes.Repeat([]byte("a"), limit+1)
+	if err := bq.Enqueue(msg); err != nil {
+		t.Fatalf("Enqueue with default configuration: %v", err)
+	}
+	if err := bq.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 
-	// A message just over the default 1 MiB limit.
-	msg := bytes.Repeat([]byte("a"), cDefaultMaxMessageSize+1)
+	bq, err = NewMmapQueue(dir, SetMaxMessageSize(limit))
+	if err != nil {
+		t.Fatalf("reopen with SetMaxMessageSize: %v", err)
+	}
+	defer bq.Close()
+
 	if err := bq.Enqueue(msg); err != ErrMessageTooLarge {
 		t.Fatalf("Enqueue oversized message: got err=%v, want ErrMessageTooLarge", err)
 	}
-
-	// A message exactly at the limit is allowed.
-	msg = bytes.Repeat([]byte("a"), cDefaultMaxMessageSize)
-	if err := bq.Enqueue(msg); err != nil {
+	if err := bq.Enqueue(msg[:limit]); err != nil {
 		t.Fatalf("Enqueue message at limit: %v", err)
+	}
+	got, err := bq.Dequeue()
+	if err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("Dequeue existing large message: got %d bytes, err=%v", len(got), err)
+	}
+}
+
+// TestTaggedRecordSizeLimit checks the encoded-size boundary on both 32-bit
+// and 64-bit platforms without allocating a message near the hard limit.
+func TestTaggedRecordSizeLimit(t *testing.T) {
+	bq := &MmapQueue{conf: newConfig()}
+	for _, tagLen := range []int{0, 255} {
+		overhead := cTagLengthSize + tagLen
+		maxPayload := cMaxMessageSize - overhead
+		if !bq.messageSizeAllowed(maxPayload, overhead) {
+			t.Errorf("record with %d tag bytes at the hard limit was rejected", tagLen)
+		}
+		if bq.messageSizeAllowed(maxPayload+1, overhead) {
+			t.Errorf("record with %d tag bytes above the hard limit was accepted", tagLen)
+		}
 	}
 }
 

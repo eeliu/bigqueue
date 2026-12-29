@@ -122,7 +122,7 @@ func TestEnqueueLargeMessage(t *testing.T) {
 	t.Parallel()
 
 	testDir := t.TempDir()
-	bq, err := NewMmapQueue(testDir, SetMaxMessageSize(cDefaultArenaSize))
+	bq, err := NewMmapQueue(testDir)
 	if err != nil {
 		t.Fatalf("unable to get BigQueue: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestEnqueueOverlapLength(t *testing.T) {
 	t.Parallel()
 
 	testDir := t.TempDir()
-	bq, err := NewMmapQueue(testDir, SetMaxMessageSize(cDefaultArenaSize))
+	bq, err := NewMmapQueue(testDir)
 	if err != nil {
 		t.Fatalf("unable to get BigQueue: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestEnqueueLargeNumberOfMessages(t *testing.T) {
 	t.Parallel()
 
 	testDir := t.TempDir()
-	bq, err := NewMmapQueue(testDir, SetMaxMessageSize(2*cDefaultArenaSize))
+	bq, err := NewMmapQueue(testDir)
 	if err != nil {
 		t.Fatalf("unable to get BigQueue: %s", err)
 	}
@@ -544,9 +544,11 @@ func TestNewBigqueueNoFolder(t *testing.T) {
 func TestNewBigqueueTooLargeArena(t *testing.T) {
 	t.Parallel()
 
+	if math.MaxInt < math.MaxInt64 {
+		t.Skip("requires an arena size large enough to exceed the filesystem limit")
+	}
 	testDir := t.TempDir()
-	arenaSize := math.MaxInt64
-	bq, err := NewMmapQueue(testDir, SetArenaSize(arenaSize))
+	bq, err := NewMmapQueue(testDir, SetArenaSize(math.MaxInt))
 	if bq != nil || !strings.Contains(err.Error(), "file too large") &&
 		!strings.Contains(err.Error(), "no space left on device") {
 
@@ -1362,7 +1364,7 @@ func TestEnqueueWithTagLargeMessage(t *testing.T) {
 	t.Parallel()
 
 	testDir := t.TempDir()
-	bq, err := NewMmapQueue(testDir, SetMaxMessageSize(2*cDefaultArenaSize))
+	bq, err := NewMmapQueue(testDir)
 	if err != nil {
 		t.Fatalf("unable to get BigQueue :: %v", err)
 	}

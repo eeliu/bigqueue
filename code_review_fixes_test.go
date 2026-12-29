@@ -1,6 +1,8 @@
 package bigqueue
 
 import (
+	"bytes"
+	"os"
 	"testing"
 )
 
@@ -78,5 +80,63 @@ func TestDequeueRejectsCorruptLength(t *testing.T) {
 	_, err = bq.Dequeue()
 	if err != ErrInvalidMessageLength {
 		t.Fatalf("Dequeue with corrupt length: got err=%v, want ErrInvalidMessageLength", err)
+	}
+}
+
+// TestDequeueRejectsTruncatedRecord verifies that only committed bytes can be
+// read, including when an arena boundary splits the record or adds padding.
+func TestDequeueRejectsTruncatedRecord(t *testing.T) {
+	arenaSize := os.Getpagesize()
+	for _, tc := range []struct {
+		name        string
+		padPrefix   bool
+		payloadSize int
+		tailArena   int
+		tailOffset  int
+	}{
+		{name: "partial prefix", payloadSize: 8, tailOffset: cInt64Size - 1},
+		{name: "tail in padding", padPrefix: true, payloadSize: 8, tailOffset: arenaSize - 1},
+		{name: "partial prefix after padding", padPrefix: true, payloadSize: 8, tailArena: 1, tailOffset: cInt64Size - 1},
+		{name: "partial payload", payloadSize: 8, tailOffset: cInt64Size + 7},
+		{name: "partial payload in next arena", payloadSize: arenaSize, tailArena: 1, tailOffset: cInt64Size - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bq, err := NewMmapQueue(t.TempDir(), SetArenaSize(arenaSize), SetPeriodicFlushDuration(0), SetPeriodicFlushOps(0))
+			if err != nil {
+				t.Fatalf("NewMmapQueue: %v", err)
+			}
+			defer bq.Close()
+
+			if tc.padPrefix {
+				// Leave four bytes in the first arena so the next prefix moves to arena 1.
+				if err := bq.Enqueue(make([]byte, arenaSize-cInt64Size-4)); err != nil {
+					t.Fatalf("Enqueue leading record: %v", err)
+				}
+				if _, err := bq.Dequeue(); err != nil {
+					t.Fatalf("Dequeue leading record: %v", err)
+				}
+			}
+
+			msg := bytes.Repeat([]byte("a"), tc.payloadSize)
+			if err := bq.Enqueue(msg); err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			tailAid, tailOffset := bq.md.getTail()
+			bq.md.putTail(tc.tailArena, tc.tailOffset)
+
+			var br bytesReader
+			bq.lock.Lock()
+			err = bq.dequeueReader(&br, bq.dc)
+			bq.lock.Unlock()
+			if err != ErrInvalidMessageLength || br.b != nil {
+				t.Fatalf("dequeue truncated record: got err=%v, buffer length=%d", err, len(br.b))
+			}
+
+			bq.md.putTail(tailAid, tailOffset)
+			got, err := bq.Dequeue()
+			if err != nil || !bytes.Equal(got, msg) || !bq.IsEmpty() {
+				t.Fatalf("Dequeue after restoring tail: got %d bytes, err=%v", len(got), err)
+			}
+		})
 	}
 }

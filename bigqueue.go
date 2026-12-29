@@ -3,6 +3,7 @@ package bigqueue
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 )
@@ -12,13 +13,10 @@ const (
 	cFilePerm        = 0744
 	cDefaultConsumer = "__default__"
 
-	// cMaxMessageSize is the maximum allowed size (in bytes) of a single
-	// message payload, including its 8-byte length prefix. It is a safety
-	// ceiling used to reject corrupt length prefixes (e.g. from a torn write
-	// during a crash) that would otherwise cause an unbounded allocation and
-	// crash the process with an out-of-memory error. The value is far larger
-	// than any realistic message while still fitting comfortably in an int.
-	cMaxMessageSize = 1 << 31 // 2 GiB
+	// cMaxMessageSize limits the byte count encoded in the 8-byte record prefix.
+	// It includes the tag length byte and tag, when present. Keeping the same
+	// ceiling on all platforms lets the decoded length fit in int on 32-bit systems.
+	cMaxMessageSize = math.MaxInt32
 )
 
 var (
@@ -28,9 +26,8 @@ var (
 	// ErrDifferentQueues is returned when caller wants to copy
 	// offsets from a consumer from a different queue.
 	ErrDifferentQueues = errors.New("consumers from different queues")
-	// ErrInvalidQueueState is returned by BacklogBytes when the queue
-	// metadata is inconsistent (tail is behind head), which indicates
-	// data corruption.
+	// ErrInvalidQueueState is returned by BacklogBytes or Dequeue when the
+	// queue cursors are inconsistent, indicating corrupt metadata.
 	ErrInvalidQueueState = errors.New("bigqueue: invalid queue state, tail is behind head")
 	// ErrTagTooLong is returned when the tag slice passed to EnqueueWithTag
 	// exceeds the maximum allowed length of 255 bytes.
@@ -39,8 +36,8 @@ var (
 	// payload does not contain a valid tag-length prefix, indicating the message
 	// was not written by EnqueueWithTag or that the data is corrupt.
 	ErrInvalidTaggedMessage = errors.New("bigqueue: invalid tagged message")
-	// ErrMessageTooLarge is returned when the message passed to an Enqueue
-	// method exceeds the configured maximum message size.
+	// ErrMessageTooLarge is returned when an Enqueue method exceeds the
+	// configured payload limit or the hard limit on the encoded record.
 	ErrMessageTooLarge = errors.New("bigqueue: message exceeds maximum allowed size")
 )
 
