@@ -192,7 +192,10 @@ func TestBacklogBytesFromConsumer(t *testing.T) {
 	}
 
 	// Create a new consumer copied from the default consumer's current position.
-	dc := &Consumer{mq: bq, base: bq.dc}
+	dc, err := bq.NewConsumer(cDefaultConsumer)
+	if err != nil {
+		t.Fatalf("NewConsumer failed: %v", err)
+	}
 	copied, err := bq.FromConsumer("copied", dc)
 	if err != nil {
 		t.Fatalf("FromConsumer failed: %v", err)

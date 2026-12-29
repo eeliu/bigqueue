@@ -3,263 +3,242 @@ package bigqueue
 import (
 	"fmt"
 	"os"
-	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/grandecola/mmap"
 )
 
-const (
-	cArenaFileSuffix = "_arena.dat"
-)
+const cArenaFileSuffix = "_arena.dat"
 
-// metadataProvider defines the interface for metadata operations needed by arenaManager.
-type metadataProvider interface {
-	getTail() (int, int)
-	getHead() (int, int)
-	putHead(aid, off int)
-	flush() error
-	getConsumerHead(addr int64) (int, int)
-	getConsumers() map[string]int64
+// arenaNode represents a file in queue order, even when it is not mapped.
+// The ID is stable across restarts and is also used in the v1 metadata.
+type arenaNode struct {
+	id          int
+	next        *arenaNode
+	initialized bool // The file can be opened without allocating space.
+
+	mapping   *mmap.File
+	mappedIdx int // Valid only while mapping is non-nil.
 }
 
-// arenaManager manages all the arenas for a bigqueue
+type arenaCursor struct {
+	node   *arenaNode
+	offset int
+}
+
+// gcMetadata is the portion of the v1 metadata needed to persist the logical
+// head before unlinking arena files.
+type gcMetadata interface {
+	putHead(aid, offset int)
+	flush() error
+}
+
+func (c arenaCursor) before(other arenaCursor) bool {
+	return c.node.id < other.node.id || (c.node == other.node && c.offset < other.offset)
+}
+
+// arenaIndex is used only during recovery. Consumer cursors must be in the
+// contiguous suffix ending at the persisted tail. An earlier GC can leave
+// holes among the older, already consumed files.
+type arenaIndex struct {
+	nodes         map[int]*arenaNode
+	firstReadable int
+}
+
+// arenaManager owns the disk-ordered node list and its independent mmap cache.
+// The queue lock protects both during normal operation.
 type arenaManager struct {
 	dir    string
 	conf   *bqConfig
-	md     metadataProvider
-	arenas map[int]*mmap.File
-	inMem  int
+	first  *arenaNode
+	mapped []*arenaNode
 }
 
-// newArenaManager returns a pointer to new arenaManager.
-func newArenaManager(dir string, conf *bqConfig, md metadataProvider) (*arenaManager, error) {
-	tailAid, _ := md.getTail()
-
-	am := &arenaManager{
-		dir:    path.Clean(dir),
-		conf:   conf,
-		md:     md,
-		arenas: make(map[int]*mmap.File),
+// newArenaManager rebuilds the node list without mapping message data. Files
+// past the committed tail can be left by an interrupted write and will be
+// reused if a later write reaches their IDs.
+func newArenaManager(dir string, conf *bqConfig, tailID, tailOffset int) (*arenaManager, arenaIndex, error) {
+	if tailID < 0 || tailOffset < 0 || tailOffset >= conf.arenaSize {
+		return nil, arenaIndex{}, fmt.Errorf("invalid tail position (%d,%d)", tailID, tailOffset)
 	}
 
-	conf.Infof("initializing arena manager; dir=%s, tail_aid=%d", am.dir, tailAid)
-
-	// we load the tail arena into memory
-	if err := am.loadArena(tailAid); err != nil {
-		conf.Errorf("failed to load tail arena; aid=%d, error=%v", tailAid, err)
-		return nil, err
+	dir = filepath.Clean(dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, arenaIndex{}, fmt.Errorf("reading arena directory: %w", err)
 	}
 
-	am.gc()
+	nodes := make(map[int]*arenaNode)
+	var ids []int
+	for _, entry := range entries {
+		prefix, ok := strings.CutSuffix(entry.Name(), cArenaFileSuffix)
+		if !ok || entry.IsDir() {
+			continue
+		}
+		id, err := strconv.Atoi(prefix)
+		if err != nil || id < 0 || id > tailID || strconv.Itoa(id) != prefix {
+			continue
+		}
+		// A zero-offset tail has no committed bytes. A killed writer may
+		// already have created its file but not yet extended it.
+		nodes[id] = &arenaNode{id: id, initialized: id != tailID || tailOffset != 0}
+		ids = append(ids, id)
+	}
 
-	return am, nil
+	if nodes[tailID] == nil {
+		if tailOffset != 0 {
+			err := fmt.Errorf("missing arena %d for tail at offset %d: %w", tailID, tailOffset, os.ErrNotExist)
+			return nil, arenaIndex{}, err
+		}
+		nodes[tailID] = &arenaNode{id: tailID}
+		ids = append(ids, tailID)
+	}
+
+	slices.Sort(ids)
+	firstReadable := tailID
+	for i := len(ids) - 2; i >= 0 && ids[i] == firstReadable-1; i-- {
+		firstReadable = ids[i]
+	}
+
+	for i := 1; i < len(ids); i++ {
+		nodes[ids[i-1]].next = nodes[ids[i]]
+	}
+
+	manager := &arenaManager{dir: dir, conf: conf, first: nodes[ids[0]]}
+	conf.Infof("initializing arena manager; dir=%s, tail_aid=%d", dir, tailID)
+	return manager, arenaIndex{nodes: nodes, firstReadable: firstReadable}, nil
 }
 
-// gc deletes the arena files that are no longer needed.
-func (m *arenaManager) gc() {
-	if m.conf.maxArenasToKeep <= 0 {
-		return
-	}
+// getArenaPath returns the on-disk path of an arena by its stable v1 ID.
+func (m *arenaManager) getArenaPath(aid int) string {
+	return filepath.Join(m.dir, strconv.Itoa(aid)+cArenaFileSuffix)
+}
 
-	// find the minimum consumer head aid
-	minHeadAid, minHeadOff := -1, -1
-	for _, addr := range m.md.getConsumers() {
-		aid, off := m.md.getConsumerHead(addr)
-		if minHeadAid == -1 || aid < minHeadAid || (aid == minHeadAid && off < minHeadOff) {
-			minHeadAid = aid
-			minHeadOff = off
+// mapArena maps a node on demand, evicting one unprotected mapping when the
+// configured limit is reached. Eviction preserves the node and the file.
+func (m *arenaManager) mapArena(node, head, tail *arenaNode) error {
+	if limit := m.conf.maxInMemArenas; limit > 0 && len(m.mapped) >= limit {
+		m.conf.Infof("memory limit reached, evicting arenas; in_mem_arenas=%d, max_in_mem_arenas=%d",
+			len(m.mapped), limit)
+		// At most two distinct nodes are protected and a nonzero limit is at least three.
+		for _, candidate := range m.mapped {
+			if candidate == head || candidate == tail {
+				continue
+			}
+			m.conf.Debugf("evicting arena from memory; aid=%d", candidate.id)
+			if err := m.unloadArena(candidate); err != nil {
+				m.conf.Errorf("failed to unload arena during eviction; aid=%d, error=%v", candidate.id, err)
+				return err
+			}
+			break
 		}
 	}
 
-	if minHeadAid == -1 {
-		return
+	file := m.getArenaPath(node.id)
+	m.conf.Debugf("opening arena file; aid=%d, path=%s", node.id, file)
+	var err error
+	if node.initialized {
+		node.mapping, err = openArena(file, m.conf.arenaSize)
+	} else {
+		node.mapping, err = newArena(file, m.conf.arenaSize)
+	}
+	if err != nil {
+		m.conf.Errorf("failed to load arena; aid=%d, error=%v", node.id, err)
+		return err
 	}
 
-	// update global head to the minimum among all consumers.
-	// this is to ensure new consumers start from the earliest available data.
-	m.md.putHead(minHeadAid, minHeadOff)
-	if err := m.md.flush(); err != nil {
+	node.initialized = true
+	node.mappedIdx = len(m.mapped)
+	m.mapped = append(m.mapped, node)
+	return nil
+}
+
+// unloadArena removes the mapping from the cache only after a successful unmap.
+func (m *arenaManager) unloadArena(node *arenaNode) error {
+	if node.mapping == nil {
+		return nil
+	}
+	m.conf.Debugf("unmapping arena; aid=%d", node.id)
+	if err := node.mapping.Unmap(); err != nil {
+		return fmt.Errorf("unmapping arena %d: %w", node.id, err)
+	}
+
+	last := len(m.mapped) - 1
+	replacement := m.mapped[last]
+	m.mapped[node.mappedIdx] = replacement
+	replacement.mappedIdx = node.mappedIdx
+	m.mapped[last] = nil
+	m.mapped = m.mapped[:last]
+	node.mapping = nil
+	return nil
+}
+
+// reclaim syncs the new logical head before removing arena files. On a sync
+// error, the caller's head stays updated in memory and no files are removed.
+func (m *arenaManager) reclaim(head arenaCursor, md gcMetadata) {
+	md.putHead(head.node.id, head.offset)
+	if err := md.flush(); err != nil {
 		m.conf.Warnf("failed to flush metadata after updating global head; error=%v", err)
 		return
 	}
 
-	// we keep maxArenasToKeep arenas before the minHeadAid
-	// everything before (minHeadAid - maxArenasToKeep) can be deleted.
-	limitAid := minHeadAid - m.conf.maxArenasToKeep
-	if limitAid <= 0 {
-		return
-	}
-
-	m.conf.Infof("garbage collection started; min_head_aid=%d, limit_aid=%d", minHeadAid, limitAid)
-
-	// startAid - we can delete from 0 up to limitAid-1.
-	for aid := 0; aid < limitAid; aid++ {
-		// remove from memory if loaded
-		if aa, ok := m.arenas[aid]; ok && aa != nil {
-			_ = m.unloadArena(aid)
-		}
-		delete(m.arenas, aid)
-
-		arenaPath := m.getArenaPath(aid)
-		if _, err := os.Stat(arenaPath); err == nil {
-			if err := os.Remove(arenaPath); err != nil {
-				m.conf.Errorf("failed to delete arena file; aid=%d, path=%s, error=%v", aid, arenaPath, err)
-			} else {
-				m.conf.Infof("arena file deleted; aid=%d, path=%s", aid, arenaPath)
-			}
-		}
+	limitID := head.node.id - m.conf.maxArenasToKeep
+	if limitID > 0 {
+		m.conf.Infof("garbage collection started; min_head_aid=%d, limit_aid=%d", head.node.id, limitID)
+		m.removeBefore(limitID)
 	}
 }
 
-// getArenaPath returns the full path for a given arena ID.
-func (m *arenaManager) getArenaPath(aid int) string {
-	fileName := fmt.Sprintf("%d%s", aid, cArenaFileSuffix)
-	return path.Join(m.dir, fileName)
-}
-
-// loadOrGetArena returns arena for a given arena ID
-func (m *arenaManager) loadOrGetArena(aid int) (*mmap.File, error) {
-	if aa, ok := m.arenas[aid]; ok && aa != nil {
-		return aa, nil
-	}
-
-	m.conf.Debugf("loading or creating arena; aid=%d", aid)
-
-	// if this is a new arena being requested (tail expansion)
-	// getTail doesn't help here because writer might be calling it before metadata update
-	// but basically if it's not in the map, we try to load or create it.
-	// In the original slice logic, relAid == len(m.arenas) triggered GC.
-	// Here we can check if it's beyond a certain aid or just trigger GC occasionally.
-
-	// before we get a new arena into memory, we need to ensure that after fetching
-	// a new arena into memory, we do not cross the provided memory limit.
-	if err := m.ensureEnoughMem(); err != nil {
-		m.conf.Errorf("failed to ensure enough memory for arena; aid=%d, error=%v", aid, err)
-		return nil, err
-	}
-
-	// now, get arena into memory
-	if err := m.loadArena(aid); err != nil {
-		m.conf.Errorf("failed to load arena; aid=%d, error=%v", aid, err)
-		return nil, err
-	}
-
-	m.gc()
-
-	return m.arenas[aid], nil
-}
-
-// ensureEnoughMem ensures that at least 1 new arena can be brought into memory.
-func (m *arenaManager) ensureEnoughMem() error {
-	// if no limit on # of arenas, no need for eviction.
-	if m.conf.maxInMemArenas == 0 {
-		return nil
-	}
-
-	// Check whether an eviction is needed to begin with.
-	if m.inMem < m.conf.maxInMemArenas {
-		return nil
-	}
-
-	m.conf.Infof("memory limit reached, evicting arenas; in_mem_arenas=%d, max_in_mem_arenas=%d", m.inMem, m.conf.maxInMemArenas)
-
-	// Start evicting from the arena just before the last arena that we have.
-	// If message size > arena size, last arena may not always be the tail arena.
-	// We always ensure that head and tail arenas are not evicted from memory.
-	// Simply iterate from the last arena until enough memory is
-	// available for a new arena to be loaded into memory
-	tailAid, _ := m.md.getTail()
-	headAid, _ := m.md.getHead()
-	for aid, aa := range m.arenas {
-		if m.inMem < m.conf.maxInMemArenas {
-			break
-		}
-
-		if aid == tailAid || aid == headAid || aa == nil {
+// removeBefore reclaims the existing prefix below limitID. The link refers to
+// the field that owns the next candidate, so a failed removal can remain in
+// the chain for the next GC while later eligible files are still reclaimed.
+func (m *arenaManager) removeBefore(limitID int) {
+	link := &m.first
+	for *link != nil && (*link).id < limitID {
+		node := *link
+		if err := m.unloadArena(node); err != nil {
+			m.conf.Errorf("failed to unmap arena during GC; aid=%d, error=%v", node.id, err)
+			link = &node.next
 			continue
 		}
-
-		m.conf.Debugf("evicting arena from memory; aid=%d", aid)
-		if err := m.unloadArena(aid); err != nil {
-			m.conf.Errorf("failed to unload arena during eviction; aid=%d, error=%v", aid, err)
-			return err
+		file := m.getArenaPath(node.id)
+		err := os.Remove(file)
+		if err != nil && !os.IsNotExist(err) {
+			m.conf.Errorf("failed to delete arena file; aid=%d, path=%s, error=%v", node.id, file, err)
+			link = &node.next
+			continue
 		}
+		if err == nil {
+			m.conf.Infof("arena file deleted; aid=%d, path=%s", node.id, file)
+		}
+		*link = node.next
+		node.next = nil
 	}
-
-	return nil
-}
-
-// loadArena will fetch the arena into memory.
-func (m *arenaManager) loadArena(aid int) error {
-	if aa, ok := m.arenas[aid]; ok && aa != nil {
-		return nil
-	}
-
-	arenaPath := m.getArenaPath(aid)
-	m.conf.Debugf("opening arena file; aid=%d, path=%s", aid, arenaPath)
-	aa, err := newArena(arenaPath, m.conf.arenaSize)
-	if err != nil {
-		return err
-	}
-
-	m.inMem++
-	m.arenas[aid] = aa
-	return nil
-}
-
-// unloadArena will remove the arena from memory.
-func (m *arenaManager) unloadArena(aid int) error {
-	aa, ok := m.arenas[aid]
-	if !ok || aa == nil {
-		return nil
-	}
-
-	m.conf.Debugf("unmapping arena; aid=%d", aid)
-	if err := aa.Unmap(); err != nil {
-		return fmt.Errorf("error in unmap :: %w", err)
-	}
-
-	m.inMem--
-	delete(m.arenas, aid)
-	return nil
 }
 
 func (m *arenaManager) flush() error {
-	for _, aa := range m.arenas {
-		if aa == nil {
-			continue
-		}
-
-		if err := aa.Flush(syscall.MS_SYNC); err != nil {
-			return fmt.Errorf("error in flushing arena file :: %w", err)
+	for _, node := range m.mapped {
+		if err := node.mapping.Flush(syscall.MS_SYNC); err != nil {
+			return fmt.Errorf("flushing arena %d: %w", node.id, err)
 		}
 	}
-
-	if err := m.md.flush(); err != nil {
-		return err
-	}
-
 	return nil
 }
 
-// close unmaps all the arenas managed by arenaManager.
 func (m *arenaManager) close() error {
 	var retErr error
-	for id, aa := range m.arenas {
-		if aa == nil {
-			continue
-		}
-
-		if err := aa.Unmap(); err != nil {
+	for len(m.mapped) != 0 {
+		last := len(m.mapped) - 1
+		node := m.mapped[last]
+		if err := m.unloadArena(node); err != nil {
 			retErr = err
+			m.mapped[last] = nil
+			m.mapped = m.mapped[:last]
 		}
-		delete(m.arenas, id)
 	}
-
-	if retErr != nil {
-		return fmt.Errorf("error in unmap :: %w", retErr)
-	}
-
-	return nil
+	return retErr
 }
