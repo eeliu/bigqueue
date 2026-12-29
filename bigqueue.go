@@ -3,6 +3,7 @@ package bigqueue
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 )
@@ -11,6 +12,11 @@ const (
 	cInt64Size       = 8
 	cFilePerm        = 0744
 	cDefaultConsumer = "__default__"
+
+	// cMaxMessageSize limits the byte count encoded in the 8-byte record prefix.
+	// It includes the tag length byte and tag, when present. Keeping the same
+	// ceiling on all platforms lets the decoded length fit in int on 32-bit systems.
+	cMaxMessageSize = math.MaxInt32
 )
 
 var (
@@ -20,9 +26,8 @@ var (
 	// ErrDifferentQueues is returned when caller wants to copy
 	// offsets from a consumer from a different queue.
 	ErrDifferentQueues = errors.New("consumers from different queues")
-	// ErrInvalidQueueState is returned by BacklogBytes when the queue
-	// metadata is inconsistent (tail is behind head), which indicates
-	// data corruption.
+	// ErrInvalidQueueState is returned by BacklogBytes or Dequeue when the
+	// queue cursors are inconsistent, indicating corrupt metadata.
 	ErrInvalidQueueState = errors.New("bigqueue: invalid queue state, tail is behind head")
 	// ErrTagTooLong is returned when the tag slice passed to EnqueueWithTag
 	// exceeds the maximum allowed length of 255 bytes.
@@ -31,6 +36,9 @@ var (
 	// payload does not contain a valid tag-length prefix, indicating the message
 	// was not written by EnqueueWithTag or that the data is corrupt.
 	ErrInvalidTaggedMessage = errors.New("bigqueue: invalid tagged message")
+	// ErrMessageTooLarge is returned when an Enqueue method exceeds the
+	// configured payload limit or the hard limit on the encoded record.
+	ErrMessageTooLarge = errors.New("bigqueue: message exceeds maximum allowed size")
 )
 
 // MmapQueue implements Queue interface.
@@ -46,6 +54,9 @@ type MmapQueue struct {
 	drain chan struct{}
 	quit  chan struct{}
 	wg    sync.WaitGroup
+
+	closeOnce sync.Once
+	closeErr  error
 
 	br bytesReader
 	sr stringReader
@@ -159,31 +170,34 @@ func (q *MmapQueue) FromConsumer(name string, from *Consumer) (*Consumer, error)
 }
 
 // Close will close metadata and arena manager.
+// Close is idempotent: subsequent calls return the same result as the first
+// call and do not panic.
 func (q *MmapQueue) Close() error {
-	// wait for background go routines to finish.
-	// we need to acquire lock afterwards so that we avoid a livelock
-	// between periodic flush goroutine and Close() function.
-	// A possible lock cycle is here:
-	//        Close() after it has acquired the lock ->
-	//     -> Close() waiting for periodic flush goroutine to stop ->
-	//     -> Periodic flush goroutine is trying to acquire the lock ->
-	//     -> Close() to release the lock
-	close(q.quit)
-	q.wg.Wait()
+	q.closeOnce.Do(func() {
+		// wait for background go routines to finish.
+		// we need to acquire lock afterwards so that we avoid a livelock
+		// between periodic flush goroutine and Close() function.
+		// A possible lock cycle is here:
+		//        Close() after it has acquired the lock ->
+		//     -> Close() waiting for periodic flush goroutine to stop ->
+		//     -> Periodic flush goroutine is trying to acquire the lock ->
+		//     -> Close() to release the lock
+		close(q.quit)
+		q.wg.Wait()
 
-	q.lock.Lock()
-	defer q.lock.Unlock()
+		q.lock.Lock()
+		defer q.lock.Unlock()
 
-	var retErr error
-	if err := q.md.close(); err != nil {
-		retErr = err
-	}
+		if err := q.md.close(); err != nil {
+			q.closeErr = err
+		}
 
-	if err := q.am.close(); err != nil {
-		retErr = err
-	}
+		if err := q.am.close(); err != nil {
+			q.closeErr = err
+		}
+	})
 
-	return retErr
+	return q.closeErr
 }
 
 // Flush syncs the in memory content of bigqueue to disk.

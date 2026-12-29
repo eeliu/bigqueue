@@ -7,6 +7,9 @@ import (
 var (
 	// ErrEmptyQueue is returned when dequeue is performed on an empty queue.
 	ErrEmptyQueue = errors.New("queue is empty")
+	// ErrInvalidMessageLength is returned when a record exceeds the queue tail
+	// or its encoded length exceeds the supported record size.
+	ErrInvalidMessageLength = errors.New("bigqueue: invalid message length")
 )
 
 // IsEmpty returns true when queue is empty for the default consumer.
@@ -90,15 +93,15 @@ func (q *MmapQueue) dequeueWithTag(base int64) ([]byte, []byte, error) {
 	r := q.br.b
 	q.br.b = nil
 
-	if len(r) < 1 {
+	if len(r) < cTagLengthSize {
 		return nil, nil, ErrInvalidTaggedMessage
 	}
-	tagLen := int(r[0])
-	if len(r) < 1+tagLen {
+	tagEnd := cTagLengthSize + int(r[0])
+	if len(r) < tagEnd {
 		return nil, nil, ErrInvalidTaggedMessage
 	}
-	tag := r[1 : 1+tagLen]
-	data := r[1+tagLen:]
+	tag := r[cTagLengthSize:tagEnd]
+	data := r[tagEnd:]
 	return data, tag, nil
 }
 
@@ -121,22 +124,34 @@ func (q *MmapQueue) dequeueString(base int64) (string, error) {
 	return r, nil
 }
 
-// dequeue reads one element of the queue into given reader.
-// It takes care of reading the element that is spread across multiple arenas.
+// dequeueReader reads one record and advances the consumer only after the read
+// succeeds. The caller must hold q.lock so the tail stays stable while reading.
 func (q *MmapQueue) dequeueReader(r reader, base int64) error {
-	if q.isEmptyNoLock(base) {
+	aid, offset := q.md.getConsumerHead(base)
+	tailAid, tailOffset := q.md.getTail()
+	arenaSize := q.conf.arenaSize
+	if aid < 0 || offset < 0 || offset >= arenaSize || tailOffset < 0 || tailOffset >= arenaSize ||
+		tailAid < aid || (tailAid == aid && tailOffset < offset) {
+		return ErrInvalidQueueState
+	}
+	if aid == tailAid && offset == tailOffset {
 		return ErrEmptyQueue
 	}
 
-	// read head
-	aid, offset := q.md.getConsumerHead(base)
-
-	// read length
-	newAid, newOffset, length, err := q.readLength(aid, offset)
+	aid, offset, length, err := q.readLength(aid, offset, tailAid, tailOffset)
 	if err != nil {
 		return err
 	}
-	aid, offset = newAid, newOffset
+
+	// Compare the payload end with the tail before growing the reader. Work in
+	// arena-relative coordinates so a large arena distance cannot overflow.
+	payloadEnd := uint64(offset) + uint64(length)
+	endArenaDelta := payloadEnd / uint64(arenaSize)
+	tailArenaDelta := uint64(tailAid - aid)
+	if endArenaDelta > tailArenaDelta ||
+		(endArenaDelta == tailArenaDelta && payloadEnd%uint64(arenaSize) > uint64(tailOffset)) {
+		return ErrInvalidMessageLength
+	}
 
 	// read message
 	r.grow(length)
@@ -152,13 +167,18 @@ func (q *MmapQueue) dequeueReader(r reader, base int64) error {
 	return nil
 }
 
-// readLength reads length of the message.
-// length is always written in 1 arena, it is never broken across arenas.
-func (q *MmapQueue) readLength(aid, offset int) (int, int, int, error) {
-	// check if length is present in same arena, if not get next arena.
-	// If length is stored in next arena, get next aid with 0 offset value.
-	if offset+cInt64Size > q.conf.arenaSize {
+// readLength reads a record's length prefix and returns the payload position
+// and size. The caller must pass valid cursors in head-to-tail order.
+func (q *MmapQueue) readLength(aid, offset, tailAid, tailOffset int) (int, int, int, error) {
+	// Writers pad the end of an arena when the full prefix will not fit.
+	if q.conf.arenaSize-offset < cInt64Size {
+		if aid == tailAid {
+			return 0, 0, 0, ErrInvalidMessageLength
+		}
 		aid, offset = aid+1, 0
+	}
+	if aid == tailAid && tailOffset-offset < cInt64Size {
+		return 0, 0, 0, ErrInvalidMessageLength
 	}
 
 	// read length
@@ -166,7 +186,12 @@ func (q *MmapQueue) readLength(aid, offset int) (int, int, int, error) {
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	length := int(aa.ReadUint64At(int64(offset)))
+	rawLength := aa.ReadUint64At(int64(offset))
+	// Check the ceiling before converting the length to a platform-sized int.
+	if rawLength > cMaxMessageSize {
+		return 0, 0, 0, ErrInvalidMessageLength
+	}
+	length := int(rawLength)
 
 	// update offset, if offset is equal to arena size,
 	// reset arena to next aid and offset to 0
@@ -180,8 +205,7 @@ func (q *MmapQueue) readLength(aid, offset int) (int, int, int, error) {
 
 // readBytes reads length bytes from arena aid starting at offset.
 func (q *MmapQueue) readBytes(r reader, aid, offset, length int) (int, int, error) {
-	counter := 0
-	for {
+	for counter := 0; counter < length; {
 		aa, err := q.am.loadOrGetArena(aid)
 		if err != nil {
 			return 0, 0, err
@@ -194,11 +218,6 @@ func (q *MmapQueue) readBytes(r reader, aid, offset, length int) (int, int, erro
 		// if offset is equal to arena size, reset arena to next aid and offset to 0.
 		if offset == q.conf.arenaSize {
 			aid, offset = aid+1, 0
-		}
-
-		// check if all bytes are read
-		if counter >= length {
-			break
 		}
 	}
 

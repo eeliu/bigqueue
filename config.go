@@ -24,6 +24,9 @@ var (
 	ErrTooFewInMemArenas = errors.New("too few in memory arenas")
 	// ErrNegativeMaxArenasToKeep is returned when max arenas to keep is negative.
 	ErrNegativeMaxArenasToKeep = errors.New("max arenas to keep cannot be negative")
+	// ErrInvalidMaxMessageSize is returned when the configured limit is outside
+	// the range from 1 byte to the hard record size limit.
+	ErrInvalidMaxMessageSize = errors.New("max message size must be between 1 and 2147483647 bytes")
 )
 
 // Logger is an interface that allows bigqueue to log messages.
@@ -40,6 +43,7 @@ type bqConfig struct {
 	arenaSize       int
 	maxInMemArenas  int
 	maxArenasToKeep int
+	maxMessageSize  int // optional payload limit in bytes; zero disables it
 	flushMutOps     int64
 	flushPeriod     time.Duration
 	logger          Logger
@@ -131,6 +135,20 @@ func SetMaxArenasToKeep(maxArenasToKeep int) Option {
 			return ErrNegativeMaxArenasToKeep
 		}
 		c.maxArenasToKeep = maxArenasToKeep
+		return nil
+	}
+}
+
+// SetMaxMessageSize returns an Option that sets the maximum enqueue payload size
+// in bytes, excluding any tag overhead. It must be between 1 and 2 GiB minus
+// one byte. Omit this option to use only the hard limit on encoded records.
+// Enqueue returns ErrMessageTooLarge if either limit is exceeded.
+func SetMaxMessageSize(maxMessageSize int) Option {
+	return func(c *bqConfig) error {
+		if maxMessageSize <= 0 || maxMessageSize > cMaxMessageSize {
+			return ErrInvalidMaxMessageSize
+		}
+		c.maxMessageSize = maxMessageSize
 		return nil
 	}
 }
