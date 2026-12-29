@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"sync"
 	"time"
+
+	"github.com/grandecola/mmap"
 )
 
 const (
@@ -46,7 +49,11 @@ type MmapQueue struct {
 	conf      *bqConfig
 	am        *arenaManager
 	md        *metadata
-	dc        int64 // default consumer
+	lockFile  *os.File // Owns the OS lock until Close releases it.
+	consumers map[string]*consumerState
+	dc        *consumerState
+	head      arenaCursor // logical starting position for new consumers
+	tail      arenaCursor // committed write position
 	mutOps    int64
 	lastFlush time.Time
 
@@ -57,6 +64,7 @@ type MmapQueue struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	closed    bool // Protected by lock. Set before releasing any resources.
 
 	br bytesReader
 	sr stringReader
@@ -65,7 +73,9 @@ type MmapQueue struct {
 	tw taggedBytesWriter
 }
 
-// NewMmapQueue constructs a new persistent queue.
+// NewMmapQueue opens a persistent queue and locks its .bigqueue.lock file until
+// Close. It returns ErrQueueInUse if the file is already locked. All processes
+// opening the same queue must use the same locking protocol.
 func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 	complete := false
 
@@ -75,6 +85,16 @@ func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 			return nil, err
 		}
 	}
+
+	lockFile, err := openQueueDirectoryLock(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !complete {
+			_ = closeQueueDirectoryLock(lockFile)
+		}
+	}()
 
 	md, err := newMetadata(dir, conf.arenaSize)
 	if err != nil {
@@ -86,8 +106,13 @@ func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 		}
 	}()
 
-	// create arena manager
-	am, err := newArenaManager(dir, conf, md)
+	existingSize := md.getArenaSize()
+	if existingSize != 0 && existingSize != conf.arenaSize {
+		return nil, ErrInvalidArenaSize
+	}
+
+	tailID, tailOffset := md.getTail()
+	am, index, err := newArenaManager(dir, conf, tailID, tailOffset)
 	if err != nil {
 		return nil, err
 	}
@@ -97,28 +122,36 @@ func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 		}
 	}()
 
-	// ensure that the arena size, if queue had existed,
-	// matches with the given arena size.
-	existingSize := md.getArenaSize()
+	bq := &MmapQueue{
+		conf:      conf,
+		am:        am,
+		md:        md,
+		lockFile:  lockFile,
+		consumers: make(map[string]*consumerState, len(md.co)),
+		tail:      arenaCursor{node: index.nodes[tailID], offset: tailOffset},
+		drain:     make(chan struct{}, 1),
+		quit:      make(chan struct{}),
+	}
+	if err := bq.restoreConsumers(index); err != nil {
+		return nil, err
+	}
+
+	// Preserve eager allocation for a new queue. A reopened empty tail can
+	// be created or extended on first write, including after a process crash.
+	if existingSize == 0 || bq.tail.node.initialized {
+		if err := am.mapArena(bq.tail.node, bq.head.node, bq.tail.node); err != nil {
+			conf.Errorf("failed to load tail arena; aid=%d, error=%v", tailID, err)
+			return nil, err
+		}
+	}
 	if existingSize == 0 {
 		md.putArenaSize(conf.arenaSize)
-	} else if existingSize != conf.arenaSize {
-		return nil, ErrInvalidArenaSize
 	}
-
-	dc, err := md.getConsumer(cDefaultConsumer)
+	bq.dc, err = bq.consumer(cDefaultConsumer, bq.head)
 	if err != nil {
-		return nil, fmt.Errorf("error in adding default consumer :: %w", err)
+		return nil, fmt.Errorf("initializing default consumer: %w", err)
 	}
-
-	bq := &MmapQueue{
-		conf:  conf,
-		am:    am,
-		md:    md,
-		dc:    dc,
-		drain: make(chan struct{}, 1),
-		quit:  make(chan struct{}),
-	}
+	bq.gc()
 	bq.wg.Add(1)
 	go bq.periodicFlush()
 
@@ -131,7 +164,65 @@ func (q *MmapQueue) GC() {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
-	q.am.gc()
+	q.gc()
+}
+
+// restoreConsumers binds v1 offsets to the canonical arena nodes. If only an
+// obsolete prefix is missing, existing consumers can still resume and GC can
+// repair the logical head before new consumers are created.
+func (q *MmapQueue) restoreConsumers(index arenaIndex) error {
+	headID, headOffset := q.md.getHead()
+	if headID >= index.firstReadable {
+		head, err := q.restoreCursor(index, headID, headOffset)
+		if err != nil {
+			return fmt.Errorf("restoring global head: %w", err)
+		}
+		q.head = head
+	}
+	for name, base := range q.md.getConsumers() {
+		id, offset := q.md.getConsumerHead(base)
+		position, err := q.restoreCursor(index, id, offset)
+		if err != nil {
+			return fmt.Errorf("restoring consumer %q: %w", name, err)
+		}
+		q.consumers[name] = &consumerState{base: base, position: position}
+	}
+	return nil
+}
+
+func (q *MmapQueue) restoreCursor(index arenaIndex, id, offset int) (arenaCursor, error) {
+	node := index.nodes[id]
+	if node == nil || id < index.firstReadable {
+		err := fmt.Errorf("arena %d is outside the readable range starting at %d: %w",
+			id, index.firstReadable, os.ErrNotExist)
+		return arenaCursor{}, err
+	}
+	position := arenaCursor{node: node, offset: offset}
+	if offset < 0 || offset >= q.conf.arenaSize || q.tail.before(position) {
+		return arenaCursor{}, fmt.Errorf("invalid position (%d,%d)", id, offset)
+	}
+	return position, nil
+}
+
+// consumer finds shared state or initializes it at start. Callers must hold
+// the queue lock after construction.
+func (q *MmapQueue) consumer(name string, start arenaCursor) (*consumerState, error) {
+	if q.closed {
+		return nil, os.ErrClosed
+	}
+	if state, ok := q.consumers[name]; ok {
+		return state, nil
+	}
+	if start.node == nil {
+		return nil, fmt.Errorf("consumer %q starts in an unavailable arena: %w", name, os.ErrNotExist)
+	}
+	base, err := q.md.getConsumer(name, start.node.id, start.offset)
+	if err != nil {
+		return nil, err
+	}
+	state := &consumerState{base: base, position: start}
+	q.consumers[name] = state
+	return state, nil
 }
 
 // NewConsumer creates a new consumer or finds an existing one with same name.
@@ -139,12 +230,12 @@ func (q *MmapQueue) NewConsumer(name string) (*Consumer, error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
-	base, err := q.md.getConsumer(name)
+	state, err := q.consumer(name, q.head)
 	if err != nil {
 		return nil, err
 	}
 
-	return &Consumer{mq: q, base: base}, nil
+	return &Consumer{mq: q, consumerState: state}, nil
 }
 
 // FromConsumer creates a new consumer or finds an existing one with same name.
@@ -157,19 +248,31 @@ func (q *MmapQueue) FromConsumer(name string, from *Consumer) (*Consumer, error)
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
-	base, err := q.md.getConsumer(name)
+	state, err := q.consumer(name, from.position)
 	if err != nil {
 		return nil, err
 	}
 
-	// update offsets to given consumer
-	aid, pos := q.md.getConsumerHead(from.base)
-	q.md.putConsumerHead(base, aid, pos)
+	position := from.position
+	q.md.putConsumerHead(state.base, position.node.id, position.offset)
+	state.position = position
 
-	return &Consumer{mq: q, base: base}, nil
+	return &Consumer{mq: q, consumerState: state}, nil
 }
 
-// Close will close metadata and arena manager.
+// getArena maps a node on demand. A cache miss triggers GC as in the v1
+// queue, using committed cursors even if a write is still in progress.
+func (q *MmapQueue) getArena(node *arenaNode) (*mmap.File, error) {
+	if node.mapping == nil {
+		if err := q.am.mapArena(node, q.head.node, q.tail.node); err != nil {
+			return nil, err
+		}
+		q.gc()
+	}
+	return node.mapping, nil
+}
+
+// Close closes the metadata and arena manager, then releases the queue file lock.
 // Close is idempotent: subsequent calls return the same result as the first
 // call and do not panic.
 func (q *MmapQueue) Close() error {
@@ -188,11 +291,15 @@ func (q *MmapQueue) Close() error {
 		q.lock.Lock()
 		defer q.lock.Unlock()
 
+		q.closed = true
 		if err := q.md.close(); err != nil {
 			q.closeErr = err
 		}
 
 		if err := q.am.close(); err != nil {
+			q.closeErr = err
+		}
+		if err := closeQueueDirectoryLock(q.lockFile); err != nil && q.closeErr == nil {
 			q.closeErr = err
 		}
 	})
@@ -205,6 +312,9 @@ func (q *MmapQueue) Flush() error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
+	if q.closed {
+		return os.ErrClosed
+	}
 	if err := q.am.flush(); err != nil {
 		return err
 	}
@@ -265,4 +375,21 @@ func (q *MmapQueue) periodicFlush() {
 			_ = q.Flush()
 		}
 	}
+}
+
+// gc advances the persisted logical head before reclaiming the disk prefix.
+// All registered consumers, including those without a live handle, pin data.
+func (q *MmapQueue) gc() {
+	if q.closed || q.conf.maxArenasToKeep <= 0 || len(q.consumers) == 0 {
+		return
+	}
+
+	oldest := q.tail
+	for _, consumer := range q.consumers {
+		if consumer.position.before(oldest) {
+			oldest = consumer.position
+		}
+	}
+	q.head = oldest
+	q.am.reclaim(oldest, q.md)
 }

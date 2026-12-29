@@ -2,6 +2,7 @@ package bigqueue
 
 import (
 	"errors"
+	"os"
 )
 
 var (
@@ -17,39 +18,26 @@ func (q *MmapQueue) IsEmpty() bool {
 	return q.isEmpty(q.dc)
 }
 
-func (q *MmapQueue) isEmpty(base int64) bool {
+func (q *MmapQueue) isEmpty(state *consumerState) bool {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
-	return q.isEmptyNoLock(base)
+	return state.position == q.tail
 }
 
-func (q *MmapQueue) isEmptyNoLock(base int64) bool {
-	headAid, headOffset := q.md.getConsumerHead(base)
-	tailAid, tailOffset := q.md.getTail()
-	return headAid == tailAid && headOffset == tailOffset
-}
-
-// BacklogBytes returns the number of bytes in the queue that have not yet been
-// consumed by the default consumer. The value includes the 8-byte length prefix
-// stored before each message payload. Returns ErrInvalidQueueState if the queue
-// metadata is inconsistent (tail behind head).
+// BacklogBytes returns the byte distance from the default consumer to the tail.
+// It includes the 8-byte length prefixes, stored tags, and arena padding.
+// It returns ErrInvalidQueueState if the tail is behind the consumer.
 func (q *MmapQueue) BacklogBytes() (int64, error) {
 	return q.backlogBytes(q.dc)
 }
 
-func (q *MmapQueue) backlogBytes(base int64) (int64, error) {
+func (q *MmapQueue) backlogBytes(state *consumerState) (int64, error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
-	return q.backlogBytesNoLock(base)
-}
-
-func (q *MmapQueue) backlogBytesNoLock(base int64) (int64, error) {
-	headAid, headOffset := q.md.getConsumerHead(base)
-	tailAid, tailOffset := q.md.getTail()
-
-	n := int64(tailAid-headAid)*int64(q.conf.arenaSize) + int64(tailOffset-headOffset)
+	head, tail := state.position, q.tail
+	n := int64(tail.node.id-head.node.id)*int64(q.conf.arenaSize) + int64(tail.offset-head.offset)
 	if n < 0 {
 		return 0, ErrInvalidQueueState
 	}
@@ -62,11 +50,11 @@ func (q *MmapQueue) Dequeue() ([]byte, error) {
 	return q.dequeue(q.dc)
 }
 
-func (q *MmapQueue) dequeue(base int64) ([]byte, error) {
+func (q *MmapQueue) dequeue(state *consumerState) ([]byte, error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
-	if err := q.dequeueReader(&q.br, base); err != nil {
+	if err := q.dequeueReader(&q.br, state); err != nil {
 		q.br.b = nil
 		return nil, err
 	}
@@ -82,11 +70,11 @@ func (q *MmapQueue) DequeueWithTag() ([]byte, []byte, error) {
 	return q.dequeueWithTag(q.dc)
 }
 
-func (q *MmapQueue) dequeueWithTag(base int64) ([]byte, []byte, error) {
+func (q *MmapQueue) dequeueWithTag(state *consumerState) ([]byte, []byte, error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
-	if err := q.dequeueReader(&q.br, base); err != nil {
+	if err := q.dequeueReader(&q.br, state); err != nil {
 		q.br.b = nil
 		return nil, nil, err
 	}
@@ -111,11 +99,11 @@ func (q *MmapQueue) DequeueString() (string, error) {
 	return q.dequeueString(q.dc)
 }
 
-func (q *MmapQueue) dequeueString(base int64) (string, error) {
+func (q *MmapQueue) dequeueString(state *consumerState) (string, error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
-	if err := q.dequeueReader(&q.sr, base); err != nil {
+	if err := q.dequeueReader(&q.sr, state); err != nil {
 		q.sr.sb.Reset()
 		return "", err
 	}
@@ -124,102 +112,89 @@ func (q *MmapQueue) dequeueString(base int64) (string, error) {
 	return r, nil
 }
 
-// dequeueReader reads one record and advances the consumer only after the read
-// succeeds. The caller must hold q.lock so the tail stays stable while reading.
-func (q *MmapQueue) dequeueReader(r reader, base int64) error {
-	aid, offset := q.md.getConsumerHead(base)
-	tailAid, tailOffset := q.md.getTail()
-	arenaSize := q.conf.arenaSize
-	if aid < 0 || offset < 0 || offset >= arenaSize || tailOffset < 0 || tailOffset >= arenaSize ||
-		tailAid < aid || (tailAid == aid && tailOffset < offset) {
+// dequeueReader reads a whole record before advancing the shared consumer
+// cursor and its v1 metadata. The caller holds the queue lock.
+func (q *MmapQueue) dequeueReader(r reader, state *consumerState) error {
+	if q.closed {
+		return os.ErrClosed
+	}
+	if q.tail.before(state.position) {
 		return ErrInvalidQueueState
 	}
-	if aid == tailAid && offset == tailOffset {
+	if state.position == q.tail {
 		return ErrEmptyQueue
 	}
 
-	aid, offset, length, err := q.readLength(aid, offset, tailAid, tailOffset)
+	position, length, err := q.readLength(state.position)
 	if err != nil {
 		return err
 	}
-
-	// Compare the payload end with the tail before growing the reader. Work in
-	// arena-relative coordinates so a large arena distance cannot overflow.
-	payloadEnd := uint64(offset) + uint64(length)
-	endArenaDelta := payloadEnd / uint64(arenaSize)
-	tailArenaDelta := uint64(tailAid - aid)
-	if endArenaDelta > tailArenaDelta ||
-		(endArenaDelta == tailArenaDelta && payloadEnd%uint64(arenaSize) > uint64(tailOffset)) {
+	if length > cMaxMessageSize || !q.canRead(position, length) {
 		return ErrInvalidMessageLength
 	}
 
-	// read message
-	r.grow(length)
-	aid, offset, err = q.readBytes(r, aid, offset, length)
+	r.grow(int(length))
+	position, err = q.readBytes(r, position, int(length))
 	if err != nil {
 		return err
 	}
 
-	// update head
-	q.md.putConsumerHead(base, aid, offset)
+	q.md.putConsumerHead(state.base, position.node.id, position.offset)
+	state.position = position
 	q.incrMutOps()
-
 	return nil
 }
 
-// readLength reads a record's length prefix and returns the payload position
-// and size. The caller must pass valid cursors in head-to-tail order.
-func (q *MmapQueue) readLength(aid, offset, tailAid, tailOffset int) (int, int, int, error) {
-	// Writers pad the end of an arena when the full prefix will not fit.
-	if q.conf.arenaSize-offset < cInt64Size {
-		if aid == tailAid {
-			return 0, 0, 0, ErrInvalidMessageLength
-		}
-		aid, offset = aid+1, 0
+// canRead checks the committed boundary before allocating a payload buffer.
+// Complete arena sizes make this check possible without walking the node list.
+func (q *MmapQueue) canRead(position arenaCursor, length uint64) bool {
+	if position.node == nil || position.node.id > q.tail.node.id {
+		return false
 	}
-	if aid == tailAid && tailOffset-offset < cInt64Size {
-		return 0, 0, 0, ErrInvalidMessageLength
-	}
-
-	// read length
-	aa, err := q.am.loadOrGetArena(aid)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	rawLength := aa.ReadUint64At(int64(offset))
-	// Check the ceiling before converting the length to a platform-sized int.
-	if rawLength > cMaxMessageSize {
-		return 0, 0, 0, ErrInvalidMessageLength
-	}
-	length := int(rawLength)
-
-	// update offset, if offset is equal to arena size,
-	// reset arena to next aid and offset to 0
-	offset += cInt64Size
-	if offset == q.conf.arenaSize {
-		aid, offset = aid+1, 0
-	}
-
-	return aid, offset, length, nil
+	end := uint64(position.offset) + length
+	arenaSize := uint64(q.conf.arenaSize)
+	endArena := end / arenaSize
+	tailDistance := uint64(q.tail.node.id - position.node.id)
+	return endArena < tailDistance || (endArena == tailDistance && end%arenaSize <= uint64(q.tail.offset))
 }
 
-// readBytes reads length bytes from arena aid starting at offset.
-func (q *MmapQueue) readBytes(r reader, aid, offset, length int) (int, int, error) {
-	for counter := 0; counter < length; {
-		aa, err := q.am.loadOrGetArena(aid)
-		if err != nil {
-			return 0, 0, err
-		}
-
-		bytesRead := r.readFrom(aa, offset, counter)
-		counter += bytesRead
-		offset += bytesRead
-
-		// if offset is equal to arena size, reset arena to next aid and offset to 0.
-		if offset == q.conf.arenaSize {
-			aid, offset = aid+1, 0
-		}
+// readLength skips any padding left at the end of an arena. The v1 format
+// always keeps the entire length prefix in a single arena.
+func (q *MmapQueue) readLength(position arenaCursor) (arenaCursor, uint64, error) {
+	if q.conf.arenaSize-position.offset < cInt64Size {
+		position = arenaCursor{node: position.node.next}
+	}
+	if !q.canRead(position, cInt64Size) {
+		return arenaCursor{}, 0, ErrInvalidMessageLength
 	}
 
-	return aid, offset, nil
+	aa, err := q.getArena(position.node)
+	if err != nil {
+		return arenaCursor{}, 0, err
+	}
+	length := aa.ReadUint64At(int64(position.offset))
+	position.offset += cInt64Size
+	if position.offset == q.conf.arenaSize {
+		position = arenaCursor{node: position.node.next}
+	}
+	return position, length, nil
+}
+
+// readBytes follows the node chain over a payload already checked against the
+// committed tail. It does not need to map an empty logical tail.
+func (q *MmapQueue) readBytes(r reader, position arenaCursor, length int) (arenaCursor, error) {
+	for copied := 0; copied < length; {
+		aa, err := q.getArena(position.node)
+		if err != nil {
+			return arenaCursor{}, err
+		}
+
+		bytesRead := r.readFrom(aa, position.offset, copied)
+		copied += bytesRead
+		position.offset += bytesRead
+		if position.offset == q.conf.arenaSize {
+			position = arenaCursor{node: position.node.next}
+		}
+	}
+	return position, nil
 }
