@@ -1,5 +1,7 @@
 package bigqueue
 
+import "os"
+
 // Enqueue adds a new slice of byte element to the tail of the queue.
 func (q *MmapQueue) Enqueue(message []byte) error {
 	if !q.messageSizeAllowed(len(message), 0) {
@@ -64,6 +66,9 @@ func (q *MmapQueue) messageSizeAllowed(payloadSize, tagOverhead int) bool {
 // after both the length and payload are written. On failure, a retry starts
 // at the committed tail and can reuse any arena files already allocated.
 func (q *MmapQueue) enqueue(w writer) error {
+	if q.closed {
+		return os.ErrClosed
+	}
 	position, err := q.writeLength(q.tail, uint64(w.len()))
 	if err != nil {
 		return err

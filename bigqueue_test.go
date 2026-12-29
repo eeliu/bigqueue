@@ -536,7 +536,7 @@ func TestNewBigqueueNoFolder(t *testing.T) {
 	t.Parallel()
 
 	bq, err := NewMmapQueue("1/2/3/4/5/6")
-	if !os.IsNotExist(errors.Unwrap(errors.Unwrap(err))) || bq != nil {
+	if !errors.Is(err, os.ErrNotExist) || bq != nil {
 		t.Fatalf("expected file not exists error, returned: %v", err)
 	}
 }
