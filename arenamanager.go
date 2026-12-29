@@ -73,7 +73,7 @@ func newArenaManager(dir string, conf *bqConfig, tailID, tailOffset int) (*arena
 	}
 
 	nodes := make(map[int]*arenaNode)
-	var ids []int
+	ids := make([]int, 0, len(entries))
 	for _, entry := range entries {
 		prefix, ok := strings.CutSuffix(entry.Name(), cArenaFileSuffix)
 		if !ok || entry.IsDir() {
