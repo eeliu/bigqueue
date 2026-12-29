@@ -53,7 +53,9 @@ func checkQueueE2EConsistency(t *testing.T, writerCount int) {
 
 	const messagesPerWriter = 128
 	const arenasToKeep = 4
+	const initialArena = "0_arena.dat"
 	dir := t.TempDir()
+	// One system page is the smallest arena size supported by SetArenaSize.
 	arenaSize := os.Getpagesize()
 	options := []bigqueue.Option{
 		bigqueue.SetArenaSize(arenaSize),
@@ -64,6 +66,10 @@ func checkQueueE2EConsistency(t *testing.T, writerCount int) {
 	}
 	queue := openE2EQueue(t, dir, options)
 	readers := openE2EReaders(t, queue)
+	initialArenas := listE2EArenas(t, dir)
+	if !slices.Equal(initialArenas, []string{initialArena}) {
+		t.Fatalf("expected only %s before the first write, found %v", initialArena, initialArenas)
+	}
 
 	// Use distinct records that regularly cross an arena boundary.
 	batches := make([][]string, writerCount)
@@ -77,7 +83,14 @@ func checkQueueE2EConsistency(t *testing.T, writerCount int) {
 			expected[message] = e2eMessagePosition{writer: writer, sequence: sequence}
 		}
 	}
-	results := exerciseE2EQueue(t, queue, batches, readers, total)
+	results := exerciseE2EQueue(t, queue, batches, readers, total, func() {
+		arenas := listE2EArenas(t, dir)
+		if len(arenas) < 3 || arenas[0] != initialArena {
+			t.Fatalf("expected the initial arena and at least 2 new arenas during writes, found %v", arenas)
+		}
+		t.Logf("arena allocation during writes (%d bytes per arena): initial %v, newly created %v",
+			arenaSize, initialArenas, arenas[1:])
+	})
 
 	var globalOrder []string
 	for _, result := range results {
@@ -109,24 +122,15 @@ func checkQueueE2EConsistency(t *testing.T, writerCount int) {
 	}
 
 	queue.GC()
-	files, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
+	arenas := listE2EArenas(t, dir)
+	if len(arenas) < arenasToKeep {
+		t.Fatalf("expected multiple arena files on disk after GC, found %v", arenas)
 	}
-	arenas := 0
-	for _, file := range files {
-		if !file.IsDir() && strings.HasSuffix(file.Name(), "_arena.dat") {
-			arenas++
-		}
-	}
-	if arenas < arenasToKeep {
-		t.Fatalf("expected multiple arena files on disk after GC, got %d", arenas)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "0_arena.dat")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(dir, initialArena)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected GC to reclaim arena 0 after all readers finished, got %v", err)
 	}
 	t.Logf("%d writers, %d readers, %d records per reader, %d arena files retained after GC",
-		writerCount, len(readers), total, arenas)
+		writerCount, len(readers), total, len(arenas))
 
 	if err := queue.Flush(); err != nil {
 		t.Fatal(err)
@@ -140,6 +144,22 @@ func checkQueueE2EConsistency(t *testing.T, writerCount int) {
 			t.Fatalf("%s: expected an empty queue after reopening, got %v", reader.name, err)
 		}
 	}
+}
+
+func listE2EArenas(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arenas := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), "_arena.dat") {
+			arenas = append(arenas, entry.Name())
+		}
+	}
+	return arenas
 }
 
 func openE2EQueue(t *testing.T, dir string, options []bigqueue.Option) *bigqueue.MmapQueue {
@@ -175,13 +195,14 @@ func openE2EReaders(t *testing.T, queue *bigqueue.MmapQueue) []e2eReader {
 
 func exerciseE2EQueue(
 	t *testing.T, queue *bigqueue.MmapQueue, batches [][]string, readers []e2eReader, total int,
+	inspectArenas func(),
 ) []e2eResult {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	workerCount := len(batches) + len(readers)
-	firstRecord := make(chan struct{}, workerCount)
-	continueWrites := make(chan struct{})
+	checkpointReady := make(chan struct{}, workerCount)
+	resume := make(chan struct{})
 	writesDone := make(chan struct{})
 	outcomes := make(chan e2eResult, workerCount)
 
@@ -197,7 +218,7 @@ func exerciseE2EQueue(
 		go func() {
 			defer workers.Done()
 			defer writers.Done()
-			err := publishE2EMessages(ctx, queue, messages, firstRecord, continueWrites)
+			err := publishE2EMessages(ctx, queue, messages, checkpointReady, resume)
 			outcomes <- e2eResult{name: fmt.Sprintf("writer-%d", writer), err: err}
 		}()
 	}
@@ -209,23 +230,24 @@ func exerciseE2EQueue(
 	for _, reader := range readers {
 		go func() {
 			defer workers.Done()
-			messages, err := collectE2EMessages(ctx, reader, total, firstRecord, writesDone)
+			messages, err := collectE2EMessages(ctx, reader, total, checkpointReady, resume, writesDone)
 			outcomes <- e2eResult{name: reader.name, messages: messages, err: err}
 		}()
 	}
 
-	// All writers and readers must complete their first operation before
-	// any writer can finish, even if one goroutine gets scheduled first.
+	// The initial write batches span several arenas. Readers pause after one
+	// record so their cursors pin the first arena while the test lists the files.
 	for range workerCount {
 		select {
-		case <-firstRecord:
+		case <-checkpointReady:
 		case result := <-outcomes:
-			t.Fatalf("%s stopped during the startup phase: %v", result.name, result.err)
+			t.Fatalf("%s stopped before the arena allocation checkpoint: %v", result.name, result.err)
 		case <-ctx.Done():
-			t.Fatalf("waiting for all workers to start: %v", ctx.Err())
+			t.Fatalf("waiting for the arena allocation checkpoint: %v", ctx.Err())
 		}
 	}
-	close(continueWrites)
+	inspectArenas()
+	close(resume)
 
 	results := make([]e2eResult, 0, len(readers))
 	for range workerCount {
@@ -246,8 +268,9 @@ func exerciseE2EQueue(
 
 func publishE2EMessages(
 	ctx context.Context, queue *bigqueue.MmapQueue, messages []string,
-	firstRecord chan<- struct{}, continueWrites <-chan struct{},
+	checkpointReady chan<- struct{}, resume <-chan struct{},
 ) error {
+	const checkpointRecords = 8
 	for index, message := range messages {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -255,12 +278,9 @@ func publishE2EMessages(
 		if err := queue.EnqueueString(message); err != nil {
 			return fmt.Errorf("enqueue record %d: %w", index, err)
 		}
-		if index == 0 {
-			firstRecord <- struct{}{}
-			select {
-			case <-continueWrites:
-			case <-ctx.Done():
-				return ctx.Err()
+		if index+1 == checkpointRecords {
+			if err := waitAtE2ECheckpoint(ctx, checkpointReady, resume); err != nil {
+				return err
 			}
 		}
 	}
@@ -268,7 +288,8 @@ func publishE2EMessages(
 }
 
 func collectE2EMessages(
-	ctx context.Context, reader e2eReader, total int, firstRecord chan<- struct{}, writesDone <-chan struct{},
+	ctx context.Context, reader e2eReader, total int,
+	checkpointReady chan<- struct{}, resume, writesDone <-chan struct{},
 ) ([]string, error) {
 	messages := make([]string, 0, total)
 	poll := time.NewTicker(time.Millisecond)
@@ -283,7 +304,9 @@ func collectE2EMessages(
 		case err == nil:
 			messages = append(messages, message)
 			if len(messages) == 1 {
-				firstRecord <- struct{}{}
+				if err := waitAtE2ECheckpoint(ctx, checkpointReady, resume); err != nil {
+					return nil, err
+				}
 			}
 		case errors.Is(err, bigqueue.ErrEmptyQueue):
 			if tailIsFinal {
@@ -314,4 +337,14 @@ func collectE2EMessages(
 		return nil, fmt.Errorf("checking the final cursor: %w", err)
 	}
 	return messages, nil
+}
+
+func waitAtE2ECheckpoint(ctx context.Context, ready chan<- struct{}, resume <-chan struct{}) error {
+	ready <- struct{}{}
+	select {
+	case <-resume:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
