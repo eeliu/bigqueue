@@ -44,6 +44,14 @@
 // In this case, bigqueue will never allocate more memory than `4KB*10=40KB`. This
 // memory is above and beyond the memory used in buffers for copying data.
 //
+// To opt in to an enqueue payload limit of 1 MiB, use SetMaxMessageSize:
+//
+//	bq, err := bigqueue.NewMmapQueue("path/to/queue", bigqueue.SetMaxMessageSize(1024*1024))
+//
+// The optional limit applies to the message payload. Enqueue also enforces a
+// hard limit of 2 GiB minus one byte on each encoded record, including any tag
+// overhead. Exceeding either limit returns ErrMessageTooLarge.
+//
 // Bigqueue allows to set periodic flush based on either elapsed time or number
 // of mutate (enqueue/dequeue) operations. Flush syncs the in memory changes of all
 // memory mapped files with disk. *This is a best effort flush*. Elapsed time and

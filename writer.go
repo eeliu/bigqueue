@@ -4,6 +4,9 @@ import (
 	"github.com/grandecola/mmap"
 )
 
+// cTagLengthSize is the number of bytes used to store the tag length.
+const cTagLengthSize = 1
+
 // writer knows how to copy data of given length to arena.
 type writer interface {
 	// len returns the length of the data that writer holds.
@@ -48,7 +51,7 @@ type taggedBytesWriter struct {
 // len returns the total number of bytes that taggedBytesWriter will write
 // (1-byte tag-length + tag + data).
 func (tw *taggedBytesWriter) len() int {
-	return 1 + len(tw.tag) + len(tw.b)
+	return cTagLengthSize + len(tw.tag) + len(tw.b)
 }
 
 // writeTo writes the tag-length byte, tag bytes, and data bytes into the arena starting
@@ -67,14 +70,14 @@ func (tw *taggedBytesWriter) writeTo(aa *mmap.File, offset, index int) int {
 	}
 
 	// Phase 1: write tag bytes (overall indices 1 .. tagLen).
-	if index < 1+tagLen {
-		tagStart := index - 1
+	if index < cTagLengthSize+tagLen {
+		tagStart := index - cTagLengthSize
 		n, _ := aa.WriteAt(tw.tag[tagStart:], int64(offset))
 		return n
 	}
 
 	// Phase 2: write data bytes (overall indices 1+tagLen ..).
-	dataStart := index - 1 - tagLen
+	dataStart := index - cTagLengthSize - tagLen
 	n, _ := aa.WriteAt(tw.b[dataStart:], int64(offset))
 	return n
 }

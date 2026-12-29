@@ -1,15 +1,13 @@
 package bigqueue
 
-import (
-	"errors"
-	"math"
-)
+import "errors"
 
 var (
 	// ErrEmptyQueue is returned when dequeue is performed on an empty queue.
 	ErrEmptyQueue = errors.New("queue is empty")
-
-	errRecordBeyondTail = errors.New("bigqueue: record exceeds the committed tail")
+	// ErrInvalidMessageLength is returned when a record exceeds the queue tail
+	// or its encoded length exceeds the supported record size.
+	ErrInvalidMessageLength = errors.New("bigqueue: invalid message length")
 )
 
 // IsEmpty returns true when queue is empty for the default consumer.
@@ -80,15 +78,15 @@ func (q *MmapQueue) dequeueWithTag(state *consumerState) ([]byte, []byte, error)
 	r := q.br.b
 	q.br.b = nil
 
-	if len(r) < 1 {
+	if len(r) < cTagLengthSize {
 		return nil, nil, ErrInvalidTaggedMessage
 	}
-	tagLen := int(r[0])
-	if len(r) < 1+tagLen {
+	tagEnd := cTagLengthSize + int(r[0])
+	if len(r) < tagEnd {
 		return nil, nil, ErrInvalidTaggedMessage
 	}
-	tag := r[1 : 1+tagLen]
-	data := r[1+tagLen:]
+	tag := r[cTagLengthSize:tagEnd]
+	data := r[tagEnd:]
 	return data, tag, nil
 }
 
@@ -114,6 +112,9 @@ func (q *MmapQueue) dequeueString(state *consumerState) (string, error) {
 // dequeueReader reads a whole record before advancing the shared consumer
 // cursor and its v1 metadata. The caller holds the queue lock.
 func (q *MmapQueue) dequeueReader(r reader, state *consumerState) error {
+	if q.tail.before(state.position) {
+		return ErrInvalidQueueState
+	}
 	if state.position == q.tail {
 		return ErrEmptyQueue
 	}
@@ -122,8 +123,8 @@ func (q *MmapQueue) dequeueReader(r reader, state *consumerState) error {
 	if err != nil {
 		return err
 	}
-	if length > math.MaxInt || !q.canRead(position, length) {
-		return errRecordBeyondTail
+	if length > cMaxMessageSize || !q.canRead(position, length) {
+		return ErrInvalidMessageLength
 	}
 
 	r.grow(int(length))
@@ -158,7 +159,7 @@ func (q *MmapQueue) readLength(position arenaCursor) (arenaCursor, uint64, error
 		position = arenaCursor{node: position.node.next}
 	}
 	if !q.canRead(position, cInt64Size) {
-		return arenaCursor{}, 0, errRecordBeyondTail
+		return arenaCursor{}, 0, ErrInvalidMessageLength
 	}
 
 	aa, err := q.getArena(position.node)

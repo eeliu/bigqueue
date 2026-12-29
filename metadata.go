@@ -263,6 +263,16 @@ func (m *metadata) getConsumer(name string, aid, offset int) (int64, error) {
 	return oldsize, nil
 }
 
+// getConsumers returns a defensive copy of the in-memory consumer index,
+// mapping consumer name to its metadata address.
+func (m *metadata) getConsumers() map[string]int64 {
+	consumers := make(map[string]int64, len(m.co))
+	for name, base := range m.co {
+		consumers[name] = base
+	}
+	return consumers
+}
+
 // flush writes the memory state of the metadata arena on to disk.
 func (m *metadata) flush() error {
 	return m.aa.Flush(syscall.MS_SYNC)

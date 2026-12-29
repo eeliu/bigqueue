@@ -2,6 +2,10 @@ package bigqueue
 
 // Enqueue adds a new slice of byte element to the tail of the queue.
 func (q *MmapQueue) Enqueue(message []byte) error {
+	if !q.messageSizeAllowed(len(message), 0) {
+		return ErrMessageTooLarge
+	}
+
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
@@ -18,6 +22,9 @@ func (q *MmapQueue) EnqueueWithTag(message []byte, tag []byte) error {
 	if len(tag) > 255 {
 		return ErrTagTooLong
 	}
+	if !q.messageSizeAllowed(len(message), cTagLengthSize+len(tag)) {
+		return ErrMessageTooLarge
+	}
 
 	q.lock.Lock()
 	defer q.lock.Unlock()
@@ -32,6 +39,10 @@ func (q *MmapQueue) EnqueueWithTag(message []byte, tag []byte) error {
 
 // EnqueueString adds a new string element to the tail of the queue.
 func (q *MmapQueue) EnqueueString(message string) error {
+	if !q.messageSizeAllowed(len(message), 0) {
+		return ErrMessageTooLarge
+	}
+
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
@@ -39,6 +50,14 @@ func (q *MmapQueue) EnqueueString(message string) error {
 	err := q.enqueue(&q.sw)
 	q.sw.s = ""
 	return err
+}
+
+// messageSizeAllowed checks the optional payload limit and the encoded record
+// ceiling. Subtract the tag overhead before adding it to the payload length so
+// taggedBytesWriter.len cannot overflow on 32-bit platforms.
+func (q *MmapQueue) messageSizeAllowed(payloadSize, tagOverhead int) bool {
+	return payloadSize <= cMaxMessageSize-tagOverhead &&
+		(q.conf.maxMessageSize == 0 || payloadSize <= q.conf.maxMessageSize)
 }
 
 // enqueue writes from a local copy of the tail cursor. Publish the tail only
