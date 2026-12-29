@@ -38,7 +38,7 @@ func TestGetConsumersReturnsDefensiveCopy(t *testing.T) {
 	}
 	defer md.close()
 
-	base, err := md.getConsumer("c1")
+	base, err := md.getConsumer("c1", 0, 0)
 	if err != nil {
 		t.Fatalf("getConsumer: %v", err)
 	}
@@ -70,12 +70,16 @@ func TestDequeueRejectsCorruptLength(t *testing.T) {
 
 	// Corrupt the length prefix to a value far larger than the message and
 	// larger than the safety ceiling.
-	headAid, headOff := bq.md.getConsumerHead(bq.dc)
-	aa, err := bq.am.loadOrGetArena(headAid)
-	if err != nil {
-		t.Fatalf("loadOrGetArena: %v", err)
+	bq.lock.Lock()
+	head := bq.dc.position
+	aa, err := bq.getArena(head.node)
+	if err == nil {
+		aa.WriteUint64At(uint64(1<<40), int64(head.offset)) // ~1 TiB
 	}
-	aa.WriteUint64At(uint64(1<<40), int64(headOff)) // ~1 TiB
+	bq.lock.Unlock()
+	if err != nil {
+		t.Fatalf("getArena: %v", err)
+	}
 
 	_, err = bq.Dequeue()
 	if err != ErrInvalidMessageLength {
@@ -121,18 +125,25 @@ func TestDequeueRejectsTruncatedRecord(t *testing.T) {
 			if err := bq.Enqueue(msg); err != nil {
 				t.Fatalf("Enqueue: %v", err)
 			}
-			tailAid, tailOffset := bq.md.getTail()
-			bq.md.putTail(tc.tailArena, tc.tailOffset)
-
 			var br bytesReader
+			node := bq.dc.position.node
+			for node != nil && node.id < tc.tailArena {
+				node = node.next
+			}
+			if node == nil || node.id != tc.tailArena {
+				t.Fatalf("missing arena %d for the truncated tail", tc.tailArena)
+			}
+
 			bq.lock.Lock()
+			tail := bq.tail
+			bq.tail = arenaCursor{node: node, offset: tc.tailOffset}
 			err = bq.dequeueReader(&br, bq.dc)
+			bq.tail = tail
 			bq.lock.Unlock()
 			if err != ErrInvalidMessageLength || br.b != nil {
 				t.Fatalf("dequeue truncated record: got err=%v, buffer length=%d", err, len(br.b))
 			}
 
-			bq.md.putTail(tailAid, tailOffset)
 			got, err := bq.Dequeue()
 			if err != nil || !bytes.Equal(got, msg) || !bq.IsEmpty() {
 				t.Fatalf("Dequeue after restoring tail: got %d bytes, err=%v", len(got), err)
