@@ -1,34 +1,57 @@
 package bigqueue
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
+	"time"
 )
 
-// openQueueDirectoryLock locks the directory inode, so aliases of dir compete
-// for the same lock. The caller owns the descriptor and releases the lock by
-// closing it after the queue's mappings have been closed.
+const queueLockFileName = ".bigqueue.lock"
+
+// ErrQueueInUse is returned when another handle holds the queue lock.
+var ErrQueueInUse = errors.New("bigqueue: queue directory already open")
+
+// queueLockOwner describes the last process to acquire the OS lock.
+type queueLockOwner struct {
+	PID        int       `json:"pid"`
+	Hostname   string    `json:"hostname,omitempty"`
+	AcquiredAt time.Time `json:"acquired_at"`
+}
+
+// openQueueDirectoryLock takes exclusive ownership before recording the holder.
+// The caller must close the lock after closing its queue mappings. Leaving the
+// file in place ensures that subsequent opens compete on the same file.
 func openQueueDirectoryLock(dir string) (*os.File, error) {
-	file, err := os.OpenFile(filepath.Clean(dir), os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	path := filepath.Join(dir, queueLockFileName)
+	file, err := openQueueLockFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("opening queue directory: %w", err)
+		return nil, fmt.Errorf("opening queue lock %q: %w", path, err)
 	}
+	if err := tryLockQueueFile(file); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("locking queue file %q: %w", path, err)
+	}
+	if err := writeQueueLockOwner(file); err != nil {
+		_ = closeQueueDirectoryLock(file)
+		return nil, fmt.Errorf("recording queue lock owner in %q: %w", path, err)
+	}
+	return file, nil
+}
 
-	for {
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err != syscall.EINTR {
-			break
-		}
+// writeQueueLockOwner replaces the diagnostic record while holding the OS lock.
+func writeQueueLockOwner(file *os.File) error {
+	hostname, _ := os.Hostname()
+	owner := queueLockOwner{PID: os.Getpid(), Hostname: hostname, AcquiredAt: time.Now().UTC()}
+	data, err := json.Marshal(owner)
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		return file, nil
+	data = append(data, '\n')
+	if _, err := file.WriteAt(data, 0); err != nil {
+		return err
 	}
-
-	_ = file.Close()
-	if err == syscall.EWOULDBLOCK {
-		return nil, fmt.Errorf("%w: %q", ErrQueueInUse, dir)
-	}
-	return nil, fmt.Errorf("locking queue directory %q: %w", dir, err)
+	return file.Truncate(int64(len(data)))
 }

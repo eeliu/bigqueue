@@ -88,6 +88,9 @@ func TestQueueDirectoryLockAcrossProcesses(t *testing.T) {
 			assertQueueDirectoryInUse(t, dir)
 		case queueLockReleased:
 			queue := openTestQueueWithLock(t, dir)
+			if owner := readQueueLockOwner(t, filepath.Join(dir, queueLockFileName)); owner.PID != os.Getpid() {
+				t.Fatalf("lock record PID = %d, want %d", owner.PID, os.Getpid())
+			}
 			if got, err := queue.DequeueString(); err != nil || got != queueLockTestMessage {
 				t.Fatalf("dequeue in the second process: got %q, %v, want %q", got, err, queueLockTestMessage)
 			}
@@ -105,6 +108,9 @@ func TestQueueDirectoryLockAcrossProcesses(t *testing.T) {
 	}
 
 	runQueueDirectoryLockProcess(t, dir, queueLockHeld)
+	if got := readQueueLockOwner(t, filepath.Join(dir, queueLockFileName)); got.PID != os.Getpid() {
+		t.Fatalf("lock record changed after subprocess contention: %+v", got)
+	}
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)
 	}

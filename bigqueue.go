@@ -23,8 +23,6 @@ const (
 )
 
 var (
-	// ErrQueueInUse is returned when another handle holds the queue directory lock.
-	ErrQueueInUse = errors.New("bigqueue: queue directory already open")
 	// ErrInvalidArenaSize is returned when persisted arena size
 	// doesn't match with desired arena size.
 	ErrInvalidArenaSize = errors.New("mismatch in arena size")
@@ -51,7 +49,7 @@ type MmapQueue struct {
 	conf      *bqConfig
 	am        *arenaManager
 	md        *metadata
-	dirLock   *os.File // Owns the advisory lock until Close releases it.
+	lockFile  *os.File // Owns the OS lock until Close releases it.
 	consumers map[string]*consumerState
 	dc        *consumerState
 	head      arenaCursor // logical starting position for new consumers
@@ -75,9 +73,9 @@ type MmapQueue struct {
 	tw taggedBytesWriter
 }
 
-// NewMmapQueue constructs a persistent queue and holds an exclusive advisory
-// lock on dir until Close. It returns ErrQueueInUse if another handle owns
-// that lock. Processes opening the same queue must all participate in locking.
+// NewMmapQueue opens a persistent queue and locks its .bigqueue.lock file until
+// Close. It returns ErrQueueInUse if the file is already locked. All processes
+// opening the same queue must use the same locking protocol.
 func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 	complete := false
 
@@ -88,13 +86,13 @@ func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 		}
 	}
 
-	dirLock, err := openQueueDirectoryLock(dir)
+	lockFile, err := openQueueDirectoryLock(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		if !complete {
-			_ = dirLock.Close()
+			_ = closeQueueDirectoryLock(lockFile)
 		}
 	}()
 
@@ -128,7 +126,7 @@ func NewMmapQueue(dir string, opts ...Option) (*MmapQueue, error) {
 		conf:      conf,
 		am:        am,
 		md:        md,
-		dirLock:   dirLock,
+		lockFile:  lockFile,
 		consumers: make(map[string]*consumerState, len(md.co)),
 		tail:      arenaCursor{node: index.nodes[tailID], offset: tailOffset},
 		drain:     make(chan struct{}, 1),
@@ -274,7 +272,7 @@ func (q *MmapQueue) getArena(node *arenaNode) (*mmap.File, error) {
 	return node.mapping, nil
 }
 
-// Close closes the metadata and arena manager, then releases the directory lock.
+// Close closes the metadata and arena manager, then releases the queue file lock.
 // Close is idempotent: subsequent calls return the same result as the first
 // call and do not panic.
 func (q *MmapQueue) Close() error {
@@ -301,7 +299,7 @@ func (q *MmapQueue) Close() error {
 		if err := q.am.close(); err != nil {
 			q.closeErr = err
 		}
-		if err := q.dirLock.Close(); err != nil && q.closeErr == nil {
+		if err := closeQueueDirectoryLock(q.lockFile); err != nil && q.closeErr == nil {
 			q.closeErr = err
 		}
 	})

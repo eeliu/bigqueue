@@ -27,9 +27,16 @@ bq, err := bigqueue.NewMmapQueue("path/to/queue")
 defer bq.Close()
 ```
 
-Each queue directory has one active `MmapQueue` handle. A second open returns
-`ErrQueueInUse` until the first handle is closed. Processes accessing the same
-directory must all use a version that participates in directory locking.
+Each queue directory has one active `MmapQueue` handle. BigQueue acquires a
+nonblocking exclusive OS lock on `.bigqueue.lock` before opening queue data.
+A second open returns `ErrQueueInUse` while that lock is held.
+
+The lock file records the last holder's PID, hostname when available, and UTC
+acquisition time. The OS lock determines ownership. `Close` releases the lock
+and leaves the file in place for the next open. Keep the queue directory at the
+same path and leave its lock file in place while any handle is open. During an
+upgrade or downgrade, close the existing process's queue before opening it in
+a version that uses a different locking protocol.
 
 bigqueue persists the data of the queue in multiple Arenas.
 Each Arena is a file on disk that is mapped into memory (RAM)
