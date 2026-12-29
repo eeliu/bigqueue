@@ -1,10 +1,21 @@
 package bigqueue
 
 import (
+	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
+)
+
+const (
+	queueLockTestDirEnv  = "BIGQUEUE_TEST_LOCK_DIR"
+	queueLockTestModeEnv = "BIGQUEUE_TEST_LOCK_MODE"
+	queueLockHeld        = "held"
+	queueLockReleased    = "released"
+	queueLockTestMessage = "written by the original owner"
 )
 
 func TestQueueDirectoryRejectsSecondOpen(t *testing.T) {
@@ -68,6 +79,54 @@ func TestQueueDirectoryLockReleasedOnOpenFailure(t *testing.T) {
 		t.Fatalf("open with a different arena size: got %v, want %v", err, ErrInvalidArenaSize)
 	}
 	openTestQueueWithLock(t, dir)
+}
+
+func TestQueueDirectoryLockAcrossProcesses(t *testing.T) {
+	if dir := os.Getenv(queueLockTestDirEnv); dir != "" {
+		switch mode := os.Getenv(queueLockTestModeEnv); mode {
+		case queueLockHeld:
+			assertQueueDirectoryInUse(t, dir)
+		case queueLockReleased:
+			queue := openTestQueueWithLock(t, dir)
+			if got, err := queue.DequeueString(); err != nil || got != queueLockTestMessage {
+				t.Fatalf("dequeue in the second process: got %q, %v, want %q", got, err, queueLockTestMessage)
+			}
+		default:
+			t.Fatalf("unknown directory lock test mode %q", mode)
+		}
+		return
+	}
+	t.Parallel()
+
+	dir := t.TempDir()
+	owner := openTestQueueWithLock(t, dir)
+	if err := owner.EnqueueString(queueLockTestMessage); err != nil {
+		t.Fatal(err)
+	}
+
+	runQueueDirectoryLockProcess(t, dir, queueLockHeld)
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runQueueDirectoryLockProcess(t, dir, queueLockReleased)
+}
+
+// runQueueDirectoryLockProcess reexecutes the test binary while the parent
+// controls the lock. A deadline bounds the wait if the child blocks on open.
+func runQueueDirectoryLockProcess(t *testing.T, dir, mode string) {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestQueueDirectoryLockAcrossProcesses$")
+	cmd.Env = append(cmd.Environ(), queueLockTestDirEnv+"="+dir, queueLockTestModeEnv+"="+mode)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("queue lock subprocess (%s): %v\n%s", mode, err, output)
+	}
 }
 
 func openTestQueueWithLock(t *testing.T, dir string) *MmapQueue {
